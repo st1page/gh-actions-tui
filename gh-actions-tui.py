@@ -21,10 +21,13 @@ from textual.widgets import (
     DataTable,
     Footer,
     Header,
+    LoadingIndicator,
     Static,
 )
 from textual.coordinate import Coordinate
 from textual.screen import Screen
+from textual import work
+from textual.worker import Worker, WorkerState
 
 
 # ── Data layer ──────────────────────────────────────────────────────
@@ -62,6 +65,36 @@ def gh_run_jobs(run_id: int) -> list[dict]:
 
 def gh_job_log(run_id: int) -> str:
     return _run_gh("run", "view", str(run_id), "--log")
+
+
+# ── Cache ──────────────────────────────────────────────────────────
+
+
+class DataCache:
+    """Simple in-memory cache for gh CLI results."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[int, list[dict]] = {}
+        self._logs: dict[int, str] = {}
+
+    def get_jobs(self, run_id: int) -> list[dict] | None:
+        return self._jobs.get(run_id)
+
+    def set_jobs(self, run_id: int, jobs: list[dict]) -> None:
+        self._jobs[run_id] = jobs
+
+    def get_log(self, run_id: int) -> str | None:
+        return self._logs.get(run_id)
+
+    def set_log(self, run_id: int, log: str) -> None:
+        self._logs[run_id] = log
+
+    def clear(self) -> None:
+        self._jobs.clear()
+        self._logs.clear()
+
+
+_cache = DataCache()
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -172,6 +205,10 @@ class LogScreen(Screen):
     #log-container {
         height: 1fr;
     }
+    #log-loading {
+        height: 1fr;
+        content-align: center middle;
+    }
     .step-content {
         padding: 0 0 0 2;
     }
@@ -181,33 +218,49 @@ class LogScreen(Screen):
         super().__init__()
         self.run_id = run_id
         self.job_name = job_name
-        self._steps: list[dict] = []
 
     def compose(self) -> ComposeResult:
         yield Header()
+        yield LoadingIndicator(id="log-loading")
         yield ScrollableContainer(id="log-container")
         yield Footer()
 
     def on_mount(self) -> None:
         self.title = f"Job: {self.job_name} (#{self.run_id})"
-        container = self.query_one("#log-container")
-        try:
+        self.query_one("#log-container").display = False
+        self._fetch_log()
+
+    @work(thread=True)
+    def _fetch_log(self) -> None:
+        """Fetch log in background thread."""
+        cached = _cache.get_log(self.run_id)
+        if cached is not None:
+            raw = cached
+        else:
             raw = gh_job_log(self.run_id)
-            self._steps = parse_log_steps(raw, self.job_name)
-            if not self._steps:
-                container.mount(Static("[dim]No log output[/dim]"))
-                return
-            for step in self._steps:
-                failed = _step_looks_failed(step["lines"])
-                log_text = "\n".join(step["lines"])
-                collapsible = Collapsible(
-                    Static(log_text, classes="step-content"),
-                    title=step["name"],
-                    collapsed=not failed,
-                )
-                container.mount(collapsible)
-        except RuntimeError as e:
-            container.mount(Static(f"[red]Error loading log: {e}[/red]"))
+            _cache.set_log(self.run_id, raw)
+        steps = parse_log_steps(raw, self.job_name)
+        self.app.call_from_thread(self._render_log, steps)
+
+    def _render_log(self, steps: list[dict]) -> None:
+        """Render log steps on the main thread."""
+        loading = self.query_one("#log-loading", LoadingIndicator)
+        container = self.query_one("#log-container")
+        loading.display = False
+        container.display = True
+
+        if not steps:
+            container.mount(Static("[dim]No log output[/dim]"))
+            return
+        for step in steps:
+            failed = _step_looks_failed(step["lines"])
+            log_text = "\n".join(step["lines"])
+            collapsible = Collapsible(
+                Static(log_text, classes="step-content"),
+                title=step["name"],
+                collapsed=not failed,
+            )
+            container.mount(collapsible)
 
     def action_pop_screen(self) -> None:
         self.app.pop_screen()
@@ -245,6 +298,10 @@ class GHActionsApp(App):
         color: $text-muted;
         padding: 0 1;
     }
+    #runs-loading, #jobs-loading {
+        height: 1fr;
+        content-align: center middle;
+    }
     """
 
     BINDINGS = [
@@ -259,24 +316,24 @@ class GHActionsApp(App):
         self._jobs: list[dict] = []
         self._selected_run_id: int | None = None
         self._focus_on_jobs = False
+        self._jobs_worker: Worker | None = None
 
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal(id="main-container"):
             with Vertical(id="runs-pane"):
                 yield Static("Runs", classes="pane-title")
+                yield LoadingIndicator(id="runs-loading")
                 yield DataTable(id="runs-table", cursor_type="row")
             with Vertical(id="jobs-pane"):
                 yield Static("", id="jobs-header")
+                yield LoadingIndicator(id="jobs-loading")
                 yield DataTable(id="jobs-table", cursor_type="row")
         yield Footer()
 
     def on_mount(self) -> None:
-        try:
-            repo = get_repo_name()
-            self.title = f"gh-actions — {repo}"
-        except RuntimeError:
-            self.title = "gh-actions"
+        self.query_one("#runs-table").display = False
+        self.query_one("#jobs-loading").display = False
 
         runs_table = self.query_one("#runs-table", DataTable)
         runs_table.add_columns("", " ", "Workflow", "Branch", "Time")
@@ -284,33 +341,53 @@ class GHActionsApp(App):
         jobs_table = self.query_one("#jobs-table", DataTable)
         jobs_table.add_columns(" ", "Job", "Duration")
 
-        self._load_runs()
-        runs_table.focus()
+        self._fetch_repo_name()
+        self._fetch_runs()
 
-    def _load_runs(self) -> None:
+    @work(thread=True)
+    def _fetch_repo_name(self) -> None:
+        try:
+            repo = get_repo_name()
+            self.app.call_from_thread(setattr, self, "title", f"gh-actions — {repo}")
+        except RuntimeError:
+            self.app.call_from_thread(setattr, self, "title", "gh-actions")
+
+    @work(thread=True)
+    def _fetch_runs(self) -> None:
+        """Fetch runs list in background."""
+        try:
+            runs = gh_run_list()
+        except RuntimeError as e:
+            self.app.call_from_thread(self.notify, f"Error: {e}", severity="error")
+            self.app.call_from_thread(self._show_runs_table)
+            return
+        self.app.call_from_thread(self._render_runs, runs)
+
+    def _show_runs_table(self) -> None:
+        self.query_one("#runs-loading").display = False
+        self.query_one("#runs-table").display = True
+
+    def _render_runs(self, runs: list[dict]) -> None:
+        self._runs = runs
         runs_table = self.query_one("#runs-table", DataTable)
         runs_table.clear()
-        try:
-            self._runs = gh_run_list()
-        except RuntimeError as e:
-            self.notify(f"Error: {e}", severity="error")
-            return
-        for run in self._runs:
+        for run in runs:
             icon = status_icon(run.get("status", ""), run.get("conclusion"))
-            marker = "›" if self._focus_on_jobs else " "
             runs_table.add_row(
-                marker,
+                " ",
                 icon,
                 run.get("workflowName", "")[:20],
                 run.get("headBranch", "")[:15],
                 relative_time(run.get("createdAt", "")),
                 key=str(run["databaseId"]),
             )
-        if self._runs:
-            self._load_jobs_for_run(self._runs[0]["databaseId"])
+        self._show_runs_table()
+        runs_table.focus()
+        if runs:
+            self._load_jobs_for_run(runs[0]["databaseId"])
 
     def _update_run_markers(self) -> None:
-        """Update the › marker column based on focus state."""
+        """Update the > marker column based on focus state."""
         runs_table = self.query_one("#runs-table", DataTable)
         cursor_row = runs_table.cursor_row
         for i in range(len(self._runs)):
@@ -321,10 +398,10 @@ class GHActionsApp(App):
             runs_table.update_cell_at(Coordinate(i, 0), marker)
 
     def _load_jobs_for_run(self, run_id: int) -> None:
+        """Start loading jobs for a run (cancels previous in-flight request)."""
         self._selected_run_id = run_id
-        jobs_table = self.query_one("#jobs-table", DataTable)
-        jobs_table.clear()
 
+        # Update header immediately
         run_info = next((r for r in self._runs if r["databaseId"] == run_id), None)
         header = self.query_one("#jobs-header", Static)
         if run_info:
@@ -332,13 +409,47 @@ class GHActionsApp(App):
                 f"Run #{run_id} · {run_info.get('workflowName', '')} · {run_info.get('headBranch', '')}"
             )
 
-        try:
-            self._jobs = gh_run_jobs(run_id)
-        except RuntimeError as e:
-            self.notify(f"Error: {e}", severity="error")
+        # Check cache first — render immediately if available
+        cached = _cache.get_jobs(run_id)
+        if cached is not None:
+            self._render_jobs(run_id, cached)
             return
 
-        for job in self._jobs:
+        # Show loading, hide table
+        self.query_one("#jobs-loading").display = True
+        self.query_one("#jobs-table").display = False
+
+        # Cancel previous worker if still running
+        if self._jobs_worker and self._jobs_worker.state == WorkerState.RUNNING:
+            self._jobs_worker.cancel()
+        self._jobs_worker = self._fetch_jobs(run_id)
+
+    @work(thread=True, exclusive=True, group="jobs")
+    def _fetch_jobs(self, run_id: int) -> None:
+        """Fetch jobs in background thread."""
+        try:
+            jobs = gh_run_jobs(run_id)
+            _cache.set_jobs(run_id, jobs)
+        except RuntimeError as e:
+            self.app.call_from_thread(self.notify, f"Error: {e}", severity="error")
+            self.app.call_from_thread(self._show_jobs_table)
+            return
+        # Only render if this run is still selected (user may have moved)
+        if self._selected_run_id == run_id:
+            self.app.call_from_thread(self._render_jobs, run_id, jobs)
+
+    def _show_jobs_table(self) -> None:
+        self.query_one("#jobs-loading").display = False
+        self.query_one("#jobs-table").display = True
+
+    def _render_jobs(self, run_id: int, jobs: list[dict]) -> None:
+        # Stale check: user may have moved to a different run
+        if self._selected_run_id != run_id:
+            return
+        self._jobs = jobs
+        jobs_table = self.query_one("#jobs-table", DataTable)
+        jobs_table.clear()
+        for job in jobs:
             icon = status_icon(job.get("status", ""), job.get("conclusion"))
             jobs_table.add_row(
                 icon,
@@ -346,6 +457,7 @@ class GHActionsApp(App):
                 job_duration(job),
                 key=str(job.get("databaseId", "")),
             )
+        self._show_jobs_table()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id == "runs-table" and event.row_key:
@@ -369,8 +481,11 @@ class GHActionsApp(App):
                 self.push_screen(LogScreen(self._selected_run_id, job_name))
 
     def action_refresh(self) -> None:
-        self._load_runs()
-        self.notify("Refreshed")
+        _cache.clear()
+        self.query_one("#runs-table").display = False
+        self.query_one("#runs-loading").display = True
+        self._fetch_runs()
+        self.notify("Refreshing...")
 
     def action_focus_runs(self) -> None:
         self._focus_on_jobs = False
